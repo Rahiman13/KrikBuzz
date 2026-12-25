@@ -1,4 +1,4 @@
-services:
+﻿services:
   - type: keyvalue
     name: krikbuzz-valkey
     plan: free
@@ -40,6 +40,22 @@ services:
       - key: JWT_SECRET
         sync: false
       - key: CLIENT_URL
-        sync: false
+        value: https://krikbuzz-frontend.onrender.com
       - key: AI_API_KEY
         sync: false
+
+  - type: web
+    name: krikbuzz-frontend
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        value: https://krikbuzz-backend.onrender.com/api
+      - key: VITE_WS_URL
+        value: wss://krikbuzz-backend.onrender.com/ws
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
