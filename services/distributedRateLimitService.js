@@ -20,6 +20,11 @@ export const configureDistributedRateLimitStore = (store) => {
   configuredStore = store || undefined;
 };
 
+export const getDistributedRateLimitStatus = () => ({
+  configured: Boolean(configuredStore),
+  ready: Boolean(configuredStore && configuredStore.isReady === true)
+});
+
 export const createDistributedRateLimitConsumer = (
   getStore = () => configuredStore
 ) =>

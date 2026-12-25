@@ -12,7 +12,7 @@ export const validateAskMatchBody = (body) => {
   }
 
   for (const field of Object.keys(body)) {
-    if (field !== "question") {
+    if (field !== "question" && field !== "previousQuestion") {
       errors.push({ field, message: `${field} is not allowed` });
     }
   }
@@ -37,7 +37,30 @@ export const validateAskMatchBody = (body) => {
     });
   }
 
-  return { errors, value: { question } };
+  let previousQuestion;
+  if (body.previousQuestion !== undefined && body.previousQuestion !== null) {
+    if (typeof body.previousQuestion !== "string") {
+      errors.push({
+        field: "previousQuestion",
+        message: "previousQuestion must be a string"
+      });
+    } else if (body.previousQuestion.trim().length > MAX_ASK_MATCH_QUESTION_LENGTH) {
+      errors.push({
+        field: "previousQuestion",
+        message: `previousQuestion must be ${MAX_ASK_MATCH_QUESTION_LENGTH} characters or fewer`
+      });
+    } else if (body.previousQuestion.trim()) {
+      previousQuestion = body.previousQuestion.trim();
+    }
+  }
+
+  return {
+    errors,
+    value: {
+      question,
+      ...(previousQuestion ? { previousQuestion } : {})
+    }
+  };
 };
 
 const validateAskMatch = (req, res, next) => {

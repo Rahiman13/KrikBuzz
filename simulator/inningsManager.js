@@ -10,6 +10,25 @@ export const DEFAULT_BATTERS = Object.freeze(
 
 export const DEFAULT_BOWLER = "Demo Bowler";
 
+export const DEFAULT_BOWLERS_INNINGS_1 = Object.freeze([
+  DEFAULT_BOWLER,
+  "Demo Bowler 2",
+  "Demo Bowler 3",
+  "Demo Bowler 4",
+  "Demo Bowler 5"
+]);
+
+export const DEFAULT_BOWLERS_INNINGS_2 = Object.freeze([
+  "Demo Bowler 6",
+  "Demo Bowler 7",
+  "Demo Bowler 8",
+  "Demo Bowler 9",
+  "Demo Bowler 10"
+]);
+
+export const getDefaultBowlersForInnings = (innings = 1) =>
+  innings % 2 === 1 ? DEFAULT_BOWLERS_INNINGS_1 : DEFAULT_BOWLERS_INNINGS_2;
+
 const calculateCompletedRuns = (delivery) => {
   const completedExtras =
     delivery.extrasType === "bye" || delivery.extrasType === "leg-bye"
@@ -30,7 +49,9 @@ export class InningsManager {
     striker,
     nonStriker,
     nextBatterIndex,
-    bowler = DEFAULT_BOWLER
+    bowler = DEFAULT_BOWLER,
+    bowlers = null,
+    target = null
   } = {}) {
     if (!Number.isSafeInteger(oversLimit) || oversLimit < 1) {
       throw new RangeError("oversLimit must be a positive integer");
@@ -41,6 +62,11 @@ export class InningsManager {
 
     this.oversLimit = oversLimit;
     this.batters = [...batters];
+    this.bowlers =
+      Array.isArray(bowlers) && bowlers.length > 0 ? [...bowlers] : null;
+    this.initialInningsParity = innings % 2;
+    this.target = Number.isSafeInteger(target) && target >= 1 ? target : null;
+    this.declared = false;
     this.state = {
       innings,
       runs,
@@ -49,8 +75,25 @@ export class InningsManager {
       striker: striker || this.batters[0],
       nonStriker: nonStriker || this.batters[1],
       nextBatterIndex: nextBatterIndex ?? 2,
-      bowler
+      bowler: bowler || (this.bowlers ? this.bowlers[0] : DEFAULT_BOWLER)
     };
+  }
+
+  getBowlerPoolForInnings(innings) {
+    if (!this.bowlers) {
+      return null;
+    }
+    const isInitialParity = innings % 2 === this.initialInningsParity;
+    return isInitialParity ? this.bowlers : getDefaultBowlersForInnings(innings);
+  }
+
+  pickNextBowler(currentBowler, innings = this.state.innings) {
+    const pool = this.getBowlerPoolForInnings(innings);
+    if (!pool || pool.length <= 1) {
+      return currentBowler;
+    }
+    const currentIndex = pool.indexOf(currentBowler);
+    return pool[(currentIndex + 1) % pool.length];
   }
 
   getState() {
@@ -80,12 +123,27 @@ export class InningsManager {
 
   isInningsComplete(state = this.state) {
     return (
+      this.declared === true ||
       state.wickets >= 10 ||
-      state.legalBalls >= this.oversLimit * 6
+      state.legalBalls >= this.oversLimit * 6 ||
+      (this.target !== null && state.runs >= this.target)
     );
   }
 
-  createNextInningsState(innings = this.state.innings + 1) {
+  declareInnings() {
+    this.declared = true;
+    return this.getState();
+  }
+
+  setTarget(target) {
+    this.target = Number.isSafeInteger(target) && target >= 1 ? target : null;
+  }
+
+  createNextInningsState(innings = this.state.innings + 1, { nextBowlers = null } = {}) {
+    const nextPool =
+      Array.isArray(nextBowlers) && nextBowlers.length > 0
+        ? nextBowlers
+        : this.getBowlerPoolForInnings(innings);
     return {
       innings,
       runs: 0,
@@ -94,7 +152,7 @@ export class InningsManager {
       striker: this.batters[0],
       nonStriker: this.batters[1],
       nextBatterIndex: 2,
-      bowler: DEFAULT_BOWLER
+      bowler: nextPool ? nextPool[0] : DEFAULT_BOWLER
     };
   }
 
@@ -137,6 +195,10 @@ export class InningsManager {
         nextState.nonStriker,
         nextState.striker
       ];
+      nextState.bowler = this.pickNextBowler(
+        nextState.bowler,
+        nextState.innings
+      );
     }
 
     return {
@@ -155,8 +217,9 @@ export class InningsManager {
     };
   }
 
-  startNextInnings(innings = this.state.innings + 1) {
-    this.state = this.createNextInningsState(innings);
+  startNextInnings(innings = this.state.innings + 1, options = {}) {
+    this.declared = false;
+    this.state = this.createNextInningsState(innings, options);
     return this.getState();
   }
 

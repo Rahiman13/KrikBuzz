@@ -1,16 +1,18 @@
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
-import { env } from "./config/env.js";
+import mongoose from "mongoose";
+import { env, parseTrustProxySetting } from "./config/env.js";
 import authRoutes from "./routes/authRoutes.js";
 import adminRoutes from "./routes/adminRoutes.js";
 import matchRoutes from "./routes/matchRoutes.js";
-import { notFoundMiddleware } from "./middleware/errorMiddleware.js";
-import errorMiddleware from "./middleware/errorMiddleware.js";
+import errorMiddleware, { notFoundMiddleware } from "./middleware/errorMiddleware.js";
+import { getDistributedRateLimitStatus } from "./services/distributedRateLimitService.js";
 
 const app = express();
 
 app.disable("x-powered-by");
+app.set("trust proxy", parseTrustProxySetting(env.TRUST_PROXY));
 app.use(
   helmet({
     contentSecurityPolicy: env.NODE_ENV === "production" ? undefined : false,
@@ -30,6 +32,30 @@ app.use("/api/admin", adminRoutes);
 app.get("/api/health", (req, res) => {
   res.status(200).json({
     status: "ok"
+  });
+});
+
+app.get("/api/health/ready", (req, res) => {
+  const mongoReady = mongoose.connection.readyState === 1;
+  const redisConfigured = Boolean(env.REDIS_URL);
+  const redisReady = redisConfigured
+    ? getDistributedRateLimitStatus().ready
+    : true;
+  const redisRequired = env.NODE_ENV === "production" && !redisConfigured;
+  const ready = mongoReady && redisReady && !redisRequired;
+
+  res.status(ready ? 200 : 503).json({
+    status: ready ? "ready" : "degraded",
+    checks: {
+      mongodb: mongoReady ? "up" : "down",
+      redis: !redisConfigured
+        ? env.NODE_ENV === "production"
+          ? "missing"
+          : "optional"
+        : redisReady
+        ? "up"
+        : "down"
+    }
   });
 });
 

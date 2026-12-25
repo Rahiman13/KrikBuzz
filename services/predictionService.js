@@ -30,7 +30,8 @@ const predictionResponse = (prediction) => ({
   bucket: prediction.bucket,
   points: prediction.points,
   status: prediction.status,
-  createdAt: prediction.createdAt
+  createdAt: prediction.createdAt,
+  updatedAt: prediction.updatedAt
 });
 
 export const getPredictionBucket = (runs) => {
@@ -189,11 +190,31 @@ export const submitPrediction = async ({
   return predictionResponse(createdPrediction);
 };
 
+export const getUserMatchPredictions = async ({ userId, matchId }) => {
+  const normalizedMatchId = normalizeMatchId(matchId);
+  const matchExists = await Match.exists({ matchId: normalizedMatchId });
+
+  if (!matchExists) {
+    throw new AppError(404, "Match not found");
+  }
+
+  const predictions = await Prediction.find({
+    userId,
+    matchId: normalizedMatchId
+  })
+    .select("_id matchId innings over bucket points status createdAt updatedAt")
+    .sort({ innings: -1, over: -1, createdAt: -1 })
+    .lean();
+
+  return predictions.map(predictionResponse);
+};
+
 export const scoreCompletedOver = async ({
   matchId,
   innings,
   over,
-  session
+  session,
+  inningsComplete = false
 }) => {
   const normalizedMatchId = normalizeMatchId(matchId);
   const ballOver = over - 1;
@@ -235,7 +256,30 @@ export const scoreCompletedOver = async ({
             ]
           }
         },
-        deliveryCount: { $sum: 1 }
+        deliveryCount: { $sum: 1 },
+        legalBalls: {
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  { $ne: ["$isLegalDelivery", false] },
+                  {
+                    $not: [
+                      {
+                        $in: [
+                          { $ifNull: ["$extrasType", null] },
+                          ["wide", "no-ball"]
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              1,
+              0
+            ]
+          }
+        }
       }
     }
   ])
@@ -243,6 +287,16 @@ export const scoreCompletedOver = async ({
 
   if (!overTotals || overTotals.deliveryCount === 0) {
     throw new Error("Cannot score an over with no persisted deliveries");
+  }
+
+  const legalBalls = overTotals.legalBalls ?? 0;
+  if (!inningsComplete && legalBalls < 6) {
+    return {
+      scoredCount: 0,
+      skipped: "over_incomplete",
+      legalBalls,
+      totalRuns: overTotals.totalRuns
+    };
   }
 
   const actualBucket = getPredictionBucket(overTotals.totalRuns);
@@ -270,6 +324,7 @@ export const scoreCompletedOver = async ({
   return {
     scoredCount: result.modifiedCount ?? result.nModified ?? 0,
     totalRuns: overTotals.totalRuns,
+    legalBalls,
     actualBucket
   };
 };

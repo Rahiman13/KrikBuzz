@@ -3,11 +3,23 @@ import Match from "../models/Match.js";
 import { InningsManager } from "../simulator/inningsManager.js";
 import { formatOvers } from "../simulator/scoreCalculator.js";
 import AppError from "../utils/AppError.js";
+import {
+  computeBattingFiguresByInnings,
+  computeBowlingFiguresByInnings,
+  computeExtrasByInnings,
+  computeInningsSummaries,
+  computeMatchResult,
+  computeOverBreakdownByInnings,
+  computePartnershipsByInnings,
+  computePhaseStatsByInnings,
+  getTeamsForInnings
+} from "../utils/matchStats.js";
+import { resolveOversLimit } from "../utils/cricketForecast.js";
 
 const matchProjection =
-  "matchId title teamA teamB format status currentInnings runs wickets legalBalls simulationState";
+  "matchId title teamA teamB format metadata toss status currentInnings runs wickets legalBalls result simulationState";
 const deliveryProjection =
-  "seq over ball batsman bowler runs extras extrasType totalRuns isWicket wicketType isLegalDelivery";
+  "seq innings over ball batsman bowler runs extras extrasType totalRuns isWicket wicketType isLegalDelivery";
 const nonTeamWicketTypes = [
   "retired hurt",
   "retired ill",
@@ -228,6 +240,97 @@ export const createAskMatchContextService = ({
       striker: safeName(state.striker),
       nonStriker: safeName(state.nonStriker)
     };
+    // Fetch full match deliveries safely for multi-innings summaries, result & bowling figures
+    let allBalls = [];
+    try {
+      const allBallsQuery = BallModel.find({ matchId: normalizedMatchId });
+      if (allBallsQuery && typeof allBallsQuery.select === "function") {
+        const fetched = await allBallsQuery
+          .select(deliveryProjection)
+          .sort({ seq: 1 })
+          .lean();
+        if (Array.isArray(fetched)) {
+          // Only treat as full-match balls if they are not filtered mock rows lacking innings
+          allBalls = fetched.filter(
+            (b) => Number.isSafeInteger(b?.innings) && b.innings >= 1
+          );
+        }
+      }
+    } catch {
+      allBalls = [];
+    }
+
+    const format = safeName(match.format) || "T20";
+    const inningsSummaries =
+      allBalls.length > 0 ? computeInningsSummaries(allBalls) : [];
+    const playerScoresByInnings =
+      allBalls.length > 0 ? computeBattingFiguresByInnings(allBalls) : {};
+    const bowlingByInnings =
+      allBalls.length > 0 ? computeBowlingFiguresByInnings(allBalls) : {};
+    const overBreakdownByInnings =
+      allBalls.length > 0 ? computeOverBreakdownByInnings(allBalls) : {};
+    const phaseStatsByInnings =
+      allBalls.length > 0 ? computePhaseStatsByInnings(allBalls, format) : {};
+    const extrasByInnings =
+      allBalls.length > 0 ? computeExtrasByInnings(allBalls) : {};
+    const partnershipsByInnings =
+      allBalls.length > 0
+        ? computePartnershipsByInnings(allBalls, state, innings)
+        : {};
+    const battingOrderByInnings = {};
+    for (const [innKey, batters] of Object.entries(playerScoresByInnings)) {
+      battingOrderByInnings[innKey] = [...batters].sort(
+        (a, b) => (a.order || 99) - (b.order || 99)
+      );
+    }
+    const currentOvers = overBreakdownByInnings[innings] || [];
+    const recentOvers = currentOvers.slice(-5);
+    const currentPartnership = partnershipsByInnings[innings]?.current || null;
+    const { oversLimit: forecastOversLimit, isDefaulted: forecastOversLimitDefaulted } =
+      resolveOversLimit({
+        configuredOversLimit:
+          Number.isSafeInteger(state.oversLimit) && state.oversLimit > 0
+            ? state.oversLimit
+            : null,
+        format
+      });
+    const currentBowlingFigures = bowlingByInnings[innings] || [];
+    const leadingWicketTaker =
+      currentBowlingFigures.length > 0
+        ? [...currentBowlingFigures].sort(
+            (a, b) =>
+              b.wickets - a.wickets ||
+              a.runs - b.runs ||
+              a.name.localeCompare(b.name)
+          )[0]
+        : null;
+    const matchResult =
+      match.result ||
+      computeMatchResult({ match, inningsSummaries });
+    const { battingTeam, bowlingTeam } = getTeamsForInnings(match, innings);
+    const firstInningsSummary = inningsSummaries.find((s) => s.innings === 1) || null;
+    const target =
+      innings === 2 && firstInningsSummary
+        ? firstInningsSummary.runs + 1
+        : null;
+    const runsToWin =
+      target !== null && runsAvailable
+        ? Math.max(0, target - runs)
+        : null;
+    const wicketsRemaining = wicketsAvailable
+      ? Math.max(0, 10 - wickets)
+      : null;
+    const effectiveRemainingBalls =
+      remainingLegalBalls !== null
+        ? remainingLegalBalls
+        : legalBallsAvailable
+        ? Math.max(0, forecastOversLimit * 6 - legalBalls)
+        : null;
+    const requiredRunRate =
+      runsToWin !== null && effectiveRemainingBalls !== null && effectiveRemainingBalls > 0
+        ? Number((runsToWin / (effectiveRemainingBalls / 6)).toFixed(2))
+        : null;
+
     const unavailable = [];
 
     if (!runsAvailable || !wicketsAvailable || !legalBallsAvailable) {
@@ -251,10 +354,24 @@ export const createAskMatchContextService = ({
     if (playerScores.length === 0) {
       unavailable.push("playerScores");
     }
+    if (currentBowlingFigures.length === 0) {
+      unavailable.push("bowlingFigures");
+    }
     if (remainingLegalBalls === null) {
       unavailable.push("oversRemaining");
     }
-    unavailable.push("target", "battingTeam", "bowlingTeam");
+    if (target === null) {
+      unavailable.push("target");
+    }
+    if (!battingTeam) {
+      unavailable.push("battingTeam");
+    }
+    if (!bowlingTeam) {
+      unavailable.push("bowlingTeam");
+    }
+    if (!matchResult) {
+      unavailable.push("result");
+    }
 
     return {
       match: {
@@ -292,15 +409,33 @@ export const createAskMatchContextService = ({
       recentDeliveries,
       previousOver,
       playerScores,
+      playerScoresByInnings,
+      battingOrderByInnings,
       topScorer: playerScores[0] || null,
+      bowlingFigures: currentBowlingFigures,
+      bowlingByInnings,
+      leadingWicketTaker,
+      inningsSummaries,
+      overBreakdownByInnings,
+      phaseStatsByInnings,
+      extrasByInnings,
+      partnershipsByInnings,
+      currentPartnership,
+      recentOvers,
+      forecastOversLimit,
+      forecastOversLimitDefaulted,
+      result: matchResult,
       remainingLegalBalls,
       remainingOvers:
         remainingLegalBalls === null
           ? null
           : formatOvers(remainingLegalBalls),
-      target: null,
-      battingTeam: null,
-      bowlingTeam: null,
+      wicketsRemaining,
+      target,
+      runsToWin,
+      requiredRunRate,
+      battingTeam,
+      bowlingTeam,
       unavailable
     };
   }

@@ -146,6 +146,50 @@ const validateCommentary = (commentary) => {
   };
 };
 
+const MATCH_STATE_EVENTS = new Set([
+  "over_completed",
+  "innings_completed",
+  "innings_declared",
+  "innings_break",
+  "follow_on_available",
+  "follow_on_decided",
+  "innings_started",
+  "target_updated",
+  "status_changed",
+  "match_completed",
+  "result_available"
+]);
+
+const validateMatchState = (payload) => {
+  const matchId = payload?.matchId;
+  const eventName = payload?.event;
+  if (!validMatchId(matchId) || !MATCH_STATE_EVENTS.has(eventName)) {
+    throw new TypeError("Invalid match_state event");
+  }
+  const data = {
+    event: eventName,
+    ...(typeof payload.status === "string" ? { status: payload.status } : {}),
+    ...(Number.isSafeInteger(payload.currentInnings) ? { currentInnings: payload.currentInnings } : {}),
+    ...(isNonNegativeInteger(payload.runs) ? { runs: payload.runs } : {}),
+    ...(isNonNegativeInteger(payload.wickets) ? { wickets: payload.wickets } : {}),
+    ...(isNonNegativeInteger(payload.legalBalls) ? { legalBalls: payload.legalBalls } : {}),
+    ...(typeof payload.overs === "string" ? { overs: payload.overs } : {}),
+    ...(Number.isSafeInteger(payload.target) && payload.target >= 1 ? { target: payload.target } : {}),
+    ...(payload.result && typeof payload.result === "object" ? { result: payload.result } : {}),
+    ...(payload.declaration && typeof payload.declaration === "object"
+      ? { declaration: payload.declaration }
+      : {}),
+    ...(payload.followOn && typeof payload.followOn === "object"
+      ? { followOn: payload.followOn }
+      : {}),
+    ...(payload.simulationState && typeof payload.simulationState === "object"
+      ? { simulationState: payload.simulationState }
+      : {}),
+    timestamp: safeTimestamp(payload.timestamp) || new Date().toISOString()
+  };
+  return { type: "match_state", matchId, data };
+};
+
 export const createEventBroadcaster = ({
   manager = connectionManager,
   schedule = (callback) => setImmediate(callback),
@@ -220,6 +264,7 @@ export const createEventBroadcaster = ({
 
   return {
     publishBall: (ball) => enqueue(createBallEvent(ball)),
+    publishMatchState: (payload) => enqueue(validateMatchState(payload)),
     publishChat: (message) => enqueue(validateChatMessage(message)),
     publishCommentary: (commentary) =>
       enqueue(validateCommentary(commentary)),
@@ -246,6 +291,7 @@ export const createEventBroadcaster = ({
 const eventBroadcaster = createEventBroadcaster();
 
 export const publishBallEvent = eventBroadcaster.publishBall;
+export const publishMatchStateEvent = eventBroadcaster.publishMatchState;
 export const publishChatMessageEvent = eventBroadcaster.publishChat;
 export const publishCommentaryEvent = eventBroadcaster.publishCommentary;
 export const publishLeaderboardEvent = eventBroadcaster.publishLeaderboard;

@@ -6,14 +6,26 @@ import { generateDelivery } from "./ballSimulator.js";
 import {
   DEFAULT_BATTERS,
   DEFAULT_BOWLER,
+  getDefaultBowlersForInnings,
   InningsManager
 } from "./inningsManager.js";
+import {
+  computeInningsSummaries,
+  computeMatchResult,
+  evaluateFollowOnEligibility,
+  getTeamsForInnings,
+  getTestMatchConfig
+} from "../utils/matchStats.js";
 import {
   enqueueLeaderboardBroadcast
 } from "../services/leaderboardService.js";
 import { scoreCompletedOver } from "../services/predictionService.js";
 import { enqueueBallCommentary } from "../services/ai/commentaryService.js";
-import { publishBallEvent } from "../websocket/eventBroadcaster.js";
+import {
+  publishBallEvent,
+  publishMatchStateEvent
+} from "../websocket/eventBroadcaster.js";
+import { formatOvers } from "./scoreCalculator.js";
 
 export const DEMO_MATCH_ID = "demo";
 export const DEFAULT_SIMULATION_INTERVAL_MS = 3000;
@@ -258,14 +270,58 @@ export const allocateNextSequence = async (
   return match.lastBallSeq;
 };
 
+const getBowlersForMatchInnings = (match, innings) => {
+  if (match?.format === "Test" && match?.testState?.followOn?.enforced === true) {
+    // Innings 1 & 4: teamA/firstTeam bats -> pool 1 bowls; Innings 2 & 3: secondTeam bats -> pool 2 bowls
+    return innings === 2 || innings === 3
+      ? getDefaultBowlersForInnings(2)
+      : getDefaultBowlersForInnings(1);
+  }
+  return getDefaultBowlersForInnings(innings);
+};
+
+const computeTestTarget = (match, allBalls = []) => {
+  if (!match || match.format !== "Test") {
+    return null;
+  }
+  const summaries = computeInningsSummaries(allBalls);
+  if (summaries.length < 3) {
+    return null;
+  }
+  const teamA = typeof match.teamA === "string" ? match.teamA.trim() : null;
+  const teamB = typeof match.teamB === "string" ? match.teamB.trim() : null;
+  if (!teamA || !teamB) {
+    return null;
+  }
+  const { battingTeam: fourthBattingTeam } = getTeamsForInnings(match, 4);
+  if (!fourthBattingTeam) {
+    return null;
+  }
+  let fourthBatPrior = 0;
+  let fourthBowlTotal = 0;
+  for (const inn of summaries) {
+    if (inn.innings >= 4) continue;
+    const { battingTeam } = getTeamsForInnings(match, inn.innings);
+    if (battingTeam === fourthBattingTeam) {
+      fourthBatPrior += inn.runs;
+    } else {
+      fourthBowlTotal += inn.runs;
+    }
+  }
+  const target = fourthBowlTotal - fourthBatPrior + 1;
+  return Number.isSafeInteger(target) && target >= 1 ? target : null;
+};
+
 export const createInningsManager = (
   match,
   { oversLimit = DEFAULT_OVERS_LIMIT } = {}
 ) => {
   const state = match.simulationState || {};
+  const innings = match.currentInnings || 1;
+  const bowlers = getBowlersForMatchInnings(match, innings);
 
   return new InningsManager({
-    innings: match.currentInnings || 1,
+    innings,
     runs: match.runs || 0,
     wickets: match.wickets || 0,
     legalBalls: match.legalBalls || 0,
@@ -273,7 +329,8 @@ export const createInningsManager = (
     striker: state.striker,
     nonStriker: state.nonStriker,
     nextBatterIndex: state.nextBatterIndex,
-    bowler: state.currentBowler || DEFAULT_BOWLER
+    bowler: state.currentBowler || bowlers[0],
+    bowlers
   });
 };
 
@@ -290,7 +347,7 @@ const createInitialSimulationState = (oversLimit, inningsLimit) => ({
 const loadMatch = async (matchId) =>
   Match.findOne({ matchId })
     .select(
-      "matchId format status currentInnings runs wickets legalBalls lastBallSeq simulationState"
+      "matchId teamA teamB format metadata toss testState status currentInnings runs wickets legalBalls lastBallSeq simulationState"
     )
     .lean();
 
@@ -399,14 +456,30 @@ const runOneDelivery = async (context) => {
   const session = await mongoose.startSession();
   let committedDelivery;
   let nextManagerState;
+  let completedInningsState;
   let matchStatus;
   let persistedInningsStatus;
   let scoredPredictionCount = 0;
+  let overCompletedFlag = false;
+  let inningsCompletedFlag = false;
+  let startedNextInningsFlag = false;
+  let computedMatchResult = null;
+  let nextTestTarget = null;
+  let followOnAvailablePayload = null;
+  let matchDocSnapshot = null;
 
   try {
     await session.withTransaction(async () => {
       committedDelivery = undefined;
       scoredPredictionCount = 0;
+      overCompletedFlag = false;
+      inningsCompletedFlag = false;
+      startedNextInningsFlag = false;
+      computedMatchResult = null;
+      completedInningsState = undefined;
+      nextTestTarget = null;
+      followOnAvailablePayload = null;
+      matchDocSnapshot = null;
       if (!hasLeadership(context)) {
         throw new SimulationLeaseLostError();
       }
@@ -424,17 +497,19 @@ const runOneDelivery = async (context) => {
         random: context.simulationOptions.random
       });
       const result = context.inningsManager.calculateNextState(delivery);
-      const startNextInnings =
+
+      const isTestMatch = context.simulationOptions.matchFormat === "Test";
+      let startNextInnings =
         result.inningsComplete &&
         result.state.innings < context.simulationOptions.inningsLimit;
+      let forceDurationDraw = false;
+      let forceInningsVictory = false;
+      let followOnUpdate = null;
+      let completionReason = null;
 
-      nextManagerState = startNextInnings
-        ? context.inningsManager.createNextInningsState(result.state.innings + 1)
-        : result.state;
-      matchStatus =
-        result.inningsComplete && !startNextInnings ? "completed" : "live";
-      persistedInningsStatus =
-        matchStatus === "completed" ? "completed" : "in_progress";
+      overCompletedFlag = Boolean(result.overCompleted);
+      inningsCompletedFlag = Boolean(result.inningsComplete);
+      completedInningsState = result.state;
 
       const [savedBall] = await Ball.create([delivery], { session });
       if (!savedBall) {
@@ -454,10 +529,172 @@ const runOneDelivery = async (context) => {
           matchId: context.matchId,
           innings: deliveryContext.innings,
           over: deliveryContext.over + 1,
-          session
+          session,
+          inningsComplete: result.inningsComplete
         });
         scoredPredictionCount = scoreResult.scoredCount;
       }
+
+      let allMatchBalls = [];
+      if (isTestMatch || (result.inningsComplete && !startNextInnings)) {
+        try {
+          const allMatchBallsQuery = Ball.find({ matchId: context.matchId });
+          allMatchBalls =
+            allMatchBallsQuery && typeof allMatchBallsQuery.select === "function"
+              ? await allMatchBallsQuery
+                  .select("innings runs extras extrasType totalRuns isWicket wicketType isLegalDelivery")
+                  .session?.(session)
+                  ?.lean?.() ?? []
+              : [];
+        } catch {
+          allMatchBalls = [];
+        }
+        if (allMatchBalls.length === 0) {
+          allMatchBalls = [committedDelivery];
+        }
+      }
+
+      if (isTestMatch) {
+        const matchDoc = await Match.findOne({ matchId: context.matchId })
+          .select("teamA teamB format metadata toss testState")
+          .session?.(session)
+          ?.lean?.() ??
+          (await Match.findOne({ matchId: context.matchId })
+            .select("teamA teamB format metadata toss testState")
+            .lean());
+        matchDocSnapshot = matchDoc;
+        const summaries = computeInningsSummaries(allMatchBalls);
+        const totalLegalBalls = summaries.reduce((sum, s) => sum + (s.legalBalls || 0), 0);
+        const { maxTotalOvers } = getTestMatchConfig(matchDoc);
+
+        // If Test innings 2 completes, evaluate follow-on eligibility
+        if (result.inningsComplete && result.state.innings === 2 && !matchDoc?.testState?.followOn?.decision) {
+          const fo = evaluateFollowOnEligibility({ match: matchDoc, inningsSummaries: summaries });
+          if (fo.eligible) {
+            followOnUpdate = {
+              eligible: true,
+              lead: fo.lead,
+              threshold: fo.threshold,
+              offeredTo: fo.offeredTo,
+              battingSecondTeam: fo.battingSecondTeam,
+              enforced: null,
+              decision: null,
+              decidedAt: null,
+              decidedBy: null
+            };
+            followOnAvailablePayload = fo;
+          }
+        }
+
+        // Check innings victory when innings 3 completes
+        if (result.inningsComplete && result.state.innings === 3) {
+          const candidate = computeMatchResult({
+            match: { ...(matchDoc || {}), status: "completed", format: "Test" },
+            inningsSummaries: summaries
+          });
+          if (candidate && candidate.marginType === "innings_and_runs") {
+            forceInningsVictory = true;
+            startNextInnings = false;
+            completionReason = "result";
+          } else {
+            nextTestTarget = computeTestTarget(matchDoc, allMatchBalls);
+          }
+        }
+
+        // Check configured Test match duration expiry (draw unless match already won on this ball)
+        if (!forceInningsVictory && totalLegalBalls >= maxTotalOvers * 6) {
+          const maybeResult = computeMatchResult({
+            match: {
+              ...(matchDoc || {}),
+              status: "completed",
+              format: "Test",
+              testState: {
+                ...(matchDoc?.testState || {}),
+                completionReason: "duration_expired"
+              }
+            },
+            inningsSummaries: summaries
+          });
+          if (maybeResult) {
+            forceDurationDraw = true;
+            startNextInnings = false;
+            completionReason =
+              maybeResult.outcome === "draw" ? "duration_expired" : "result";
+          }
+        }
+      }
+
+      startedNextInningsFlag = Boolean(startNextInnings);
+      const nextBowlers =
+        startNextInnings && isTestMatch
+          ? getBowlersForMatchInnings(matchDocSnapshot, result.state.innings + 1)
+          : null;
+
+      nextManagerState = startNextInnings
+        ? context.inningsManager.createNextInningsState(result.state.innings + 1, {
+            nextBowlers
+          })
+        : result.state;
+      matchStatus =
+        forceDurationDraw ||
+        forceInningsVictory ||
+        (result.inningsComplete && !startNextInnings)
+          ? "completed"
+          : "live";
+      persistedInningsStatus =
+        matchStatus === "completed" ? "completed" : "in_progress";
+
+      let computedResult = null;
+      if (matchStatus === "completed") {
+        try {
+          const matchDoc =
+            matchDocSnapshot ||
+            (await Match.findOne({ matchId: context.matchId })
+              .select("teamA teamB format metadata toss testState")
+              .lean());
+          const summaries = computeInningsSummaries(
+            allMatchBalls.length > 0 ? allMatchBalls : [committedDelivery]
+          );
+          const effectiveCompletionReason =
+            completionReason || matchDoc?.testState?.completionReason || "result";
+          computedResult = computeMatchResult({
+            match: {
+              ...(matchDoc || {}),
+              status: "completed",
+              ...(isTestMatch
+                ? {
+                    testState: {
+                      ...(matchDoc?.testState || {}),
+                      completionReason: effectiveCompletionReason
+                    }
+                  }
+                : {})
+            },
+            inningsSummaries: summaries
+          });
+        } catch {
+          computedResult = null;
+        }
+        computedMatchResult = computedResult;
+      }
+
+      const updateSet = {
+        status: matchStatus,
+        currentInnings: nextManagerState.innings,
+        runs: nextManagerState.runs,
+        wickets: nextManagerState.wickets,
+        legalBalls: nextManagerState.legalBalls,
+        simulationState: persistableSimulationState(
+          nextManagerState,
+          context.simulationOptions,
+          persistedInningsStatus
+        ),
+        ...(computedResult ? { result: computedResult } : {}),
+        ...(followOnUpdate ? { "testState.followOn": followOnUpdate } : {}),
+        ...(matchStatus === "completed" && isTestMatch
+          ? { "testState.completionReason": completionReason || "result" }
+          : {})
+      };
 
       const updateResult = await Match.updateOne(
         {
@@ -465,18 +702,7 @@ const runOneDelivery = async (context) => {
           lastBallSeq: seq
         },
         {
-          $set: {
-            status: matchStatus,
-            currentInnings: nextManagerState.innings,
-            runs: nextManagerState.runs,
-            wickets: nextManagerState.wickets,
-            legalBalls: nextManagerState.legalBalls,
-            simulationState: persistableSimulationState(
-              nextManagerState,
-              context.simulationOptions,
-              persistedInningsStatus
-            )
-          }
+          $set: updateSet
         },
         { session, runValidators: true }
       );
@@ -484,7 +710,6 @@ const runOneDelivery = async (context) => {
       if (updateResult.matchedCount !== 1) {
         throw new SimulationLeaseLostError();
       }
-
     });
   } finally {
     await session.endSession();
@@ -495,12 +720,123 @@ const runOneDelivery = async (context) => {
   }
 
   context.inningsManager.restoreState(nextManagerState);
+  if (
+    startedNextInningsFlag &&
+    completedInningsState?.innings === 1 &&
+    context.simulationOptions.inningsLimit === 2
+  ) {
+    context.inningsManager.setTarget((completedInningsState.runs ?? 0) + 1);
+  } else if (startedNextInningsFlag && nextManagerState.innings === 4 && nextTestTarget !== null) {
+    context.inningsManager.setTarget(nextTestTarget);
+  } else if (startedNextInningsFlag) {
+    context.inningsManager.setTarget(null);
+  }
   try {
     context.simulationOptions.publishBall(committedDelivery);
   } catch (error) {
     console.error(
       `Could not enqueue persisted ball broadcast (${error.name || "Error"})`
     );
+  }
+  const emitState = (payload) => {
+    try {
+      context.simulationOptions.publishMatchState?.({
+        matchId: context.matchId,
+        ...payload
+      });
+    } catch (error) {
+      console.error(
+        `Could not enqueue match_state broadcast (${error.name || "Error"})`
+      );
+    }
+  };
+  if (overCompletedFlag) {
+    emitState({
+      event: "over_completed",
+      status: matchStatus,
+      currentInnings: completedInningsState?.innings ?? deliveryContext.innings,
+      runs: completedInningsState?.runs ?? 0,
+      wickets: completedInningsState?.wickets ?? 0,
+      legalBalls: completedInningsState?.legalBalls ?? 0,
+      overs: formatOvers(completedInningsState?.legalBalls ?? 0)
+    });
+  }
+  if (inningsCompletedFlag) {
+    emitState({
+      event: "innings_completed",
+      status: matchStatus,
+      currentInnings: completedInningsState?.innings ?? deliveryContext.innings,
+      runs: completedInningsState?.runs ?? 0,
+      wickets: completedInningsState?.wickets ?? 0,
+      legalBalls: completedInningsState?.legalBalls ?? 0,
+      overs: formatOvers(completedInningsState?.legalBalls ?? 0)
+    });
+  }
+  if (startedNextInningsFlag) {
+    const newTarget =
+      completedInningsState?.innings === 1 &&
+      context.simulationOptions.inningsLimit === 2
+        ? (completedInningsState.runs ?? 0) + 1
+        : nextManagerState.innings === 4 && nextTestTarget !== null
+        ? nextTestTarget
+        : undefined;
+    emitState({
+      event: "innings_break",
+      status: matchStatus,
+      currentInnings: completedInningsState?.innings ?? 1,
+      ...(newTarget ? { target: newTarget } : {})
+    });
+    if (followOnAvailablePayload) {
+      emitState({
+        event: "follow_on_available",
+        status: matchStatus,
+        currentInnings: completedInningsState?.innings ?? 2,
+        followOn: followOnAvailablePayload
+      });
+    }
+    emitState({
+      event: "innings_started",
+      status: "live",
+      currentInnings: nextManagerState.innings,
+      runs: nextManagerState.runs,
+      wickets: nextManagerState.wickets,
+      legalBalls: nextManagerState.legalBalls,
+      overs: formatOvers(nextManagerState.legalBalls),
+      ...(newTarget ? { target: newTarget } : {}),
+      simulationState: persistableSimulationState(
+        nextManagerState,
+        context.simulationOptions,
+        persistedInningsStatus
+      )
+    });
+    if (newTarget) {
+      emitState({
+        event: "target_updated",
+        status: "live",
+        currentInnings: nextManagerState.innings,
+        target: newTarget
+      });
+    }
+  }
+  if (matchStatus === "completed") {
+    emitState({
+      event: "match_completed",
+      status: "completed",
+      currentInnings: nextManagerState.innings,
+      runs: nextManagerState.runs,
+      wickets: nextManagerState.wickets,
+      legalBalls: nextManagerState.legalBalls,
+      overs: formatOvers(nextManagerState.legalBalls),
+      ...(computedMatchResult ? { result: computedMatchResult } : {})
+    });
+    if (computedMatchResult) {
+      emitState({
+        event: "result_available",
+        status: "completed",
+        currentInnings: nextManagerState.innings,
+        result: computedMatchResult
+      });
+    }
   }
   if (scoredPredictionCount > 0) {
     try {
@@ -664,6 +1000,7 @@ const resolveSimulationOptions = (match, options) => {
   const formatDefaults = FORMAT_SIMULATION_LIMITS[match.format] || {};
   return {
     ...options,
+    matchFormat: match.format,
     oversLimit:
       options.oversLimit ??
       match.simulationState?.oversLimit ??
@@ -754,6 +1091,43 @@ const startSimulationInternal = async (context, requestedOptions) => {
       match,
       context.simulationOptions
     );
+    if (
+      (match.currentInnings || 1) === 2 &&
+      (match.simulationState?.inningsLimit || context.simulationOptions.inningsLimit) === 2
+    ) {
+      try {
+        const inn1BallsQuery = Ball.find({ matchId: context.matchId, innings: 1 });
+        const inn1Balls =
+          inn1BallsQuery && typeof inn1BallsQuery.select === "function"
+            ? await inn1BallsQuery.select("runs extras totalRuns").lean()
+            : [];
+        if (Array.isArray(inn1Balls) && inn1Balls.length > 0) {
+          const inn1Total = inn1Balls.reduce(
+            (sum, b) => sum + (b.totalRuns ?? (b.runs || 0) + (b.extras || 0)),
+            0
+          );
+          context.inningsManager.setTarget(inn1Total + 1);
+        }
+      } catch {
+        // Keep null target if history cannot be read
+      }
+    } else if (match.format === "Test" && (match.currentInnings || 1) === 4) {
+      try {
+        const priorBallsQuery = Ball.find({ matchId: context.matchId, innings: { $lt: 4 } });
+        const priorBalls =
+          priorBallsQuery && typeof priorBallsQuery.select === "function"
+            ? await priorBallsQuery
+                .select("innings runs extras extrasType totalRuns isWicket wicketType isLegalDelivery")
+                .lean()
+            : [];
+        const testTarget = computeTestTarget(match, priorBalls);
+        if (testTarget !== null) {
+          context.inningsManager.setTarget(testTarget);
+        }
+      } catch {
+        // Keep null target if history cannot be read
+      }
+    }
     context.simulationOptions = {
       ...context.simulationOptions,
       oversLimit:
@@ -794,6 +1168,7 @@ export const startSimulation = async ({
   random = Math.random,
   enqueueCommentary = enqueueBallCommentary,
   publishBall = publishBallEvent,
+  publishMatchState = publishMatchStateEvent,
   enqueueLeaderboard = enqueueLeaderboardBroadcast
 } = {}) => {
   const normalizedMatchId = validateMatchId(matchId);
@@ -860,6 +1235,7 @@ export const startSimulation = async ({
     random,
     enqueueCommentary,
     publishBall,
+    publishMatchState,
     enqueueLeaderboard
   };
   const pending = startSimulationInternal(context, options);

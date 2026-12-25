@@ -187,7 +187,7 @@ export const createWebSocketServer = (
 
     let payload;
     try {
-      payload = jwt.verify(credentials.token, jwtSecret);
+      payload = jwt.verify(credentials.token, jwtSecret, { algorithms: ["HS256"] });
     } catch {
       reject(socket, 401, "Invalid authentication token");
       return;

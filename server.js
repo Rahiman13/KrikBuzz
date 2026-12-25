@@ -39,6 +39,19 @@ const closeHttpServer = () =>
     server.close((error) => (error ? reject(error) : resolve()));
   });
 
+const cleanupResources = async () => {
+  await stopCommentaryProcessing();
+  await waitForCommentaryQueue();
+  await flushEventBroadcaster();
+  if (redisEventTransport) {
+    await redisEventTransport.close();
+    redisEventTransport = undefined;
+    setEventTransport(null);
+    configureDistributedRateLimitStore(null);
+  }
+  await mongoose.disconnect();
+};
+
 const shutdown = async (signal) => {
   if (shutdownPromise) {
     return shutdownPromise;
@@ -49,16 +62,7 @@ const shutdown = async (signal) => {
     await closeWebSocketServer();
     await stopSimulation();
     await closeHttpServer();
-    await stopCommentaryProcessing();
-    await waitForCommentaryQueue();
-    await flushEventBroadcaster();
-    if (redisEventTransport) {
-      await redisEventTransport.close();
-      redisEventTransport = undefined;
-      setEventTransport(null);
-      configureDistributedRateLimitStore(null);
-    }
-    await mongoose.disconnect();
+    await cleanupResources();
   })();
 
   return shutdownPromise;
@@ -107,7 +111,7 @@ const startServer = async () => {
       canAcceptConnections: () =>
         !redisEventTransport || redisEventTransport.isReady
     });
-    server.listen(env.PORT, () => {
+    server.listen(env.PORT, "0.0.0.0", () => {
       console.log(`Krikbuzz backend running on port ${env.PORT}`);
     });
   } catch (error) {
@@ -119,16 +123,7 @@ const startServer = async () => {
     process.exitCode = 1;
     await closeWebSocketServer();
     await stopSimulation();
-    await stopCommentaryProcessing();
-    await waitForCommentaryQueue();
-    await flushEventBroadcaster();
-    if (redisEventTransport) {
-      await redisEventTransport.close();
-      redisEventTransport = undefined;
-      setEventTransport(null);
-      configureDistributedRateLimitStore(null);
-    }
-    await mongoose.disconnect();
+    await cleanupResources();
   }
 };
 

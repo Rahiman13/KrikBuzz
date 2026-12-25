@@ -27,6 +27,20 @@ const isRecord = (value) =>
 const isTimestamp = (value) =>
   typeof value === "string" && Number.isFinite(Date.parse(value));
 
+const VALID_MATCH_STATE_EVENTS = new Set([
+  "over_completed",
+  "innings_completed",
+  "innings_declared",
+  "innings_break",
+  "follow_on_available",
+  "follow_on_decided",
+  "innings_started",
+  "target_updated",
+  "status_changed",
+  "match_completed",
+  "result_available"
+]);
+
 const isValidEvent = (event) => {
   if (!event || typeof event !== "object" || !isValidMatchId(event.matchId)) {
     return false;
@@ -108,6 +122,15 @@ const isValidEvent = (event) => {
       (data.createdAt === undefined || isTimestamp(data.createdAt))
     );
   }
+  if (event.type === "match_state") {
+    const data = event.data;
+    return (
+      isRecord(data) &&
+      typeof data.event === "string" &&
+      VALID_MATCH_STATE_EVENTS.has(data.event) &&
+      (data.timestamp === undefined || isTimestamp(data.timestamp))
+    );
+  }
   return false;
 };
 
@@ -120,6 +143,12 @@ const semanticEventKey = (event) => {
   }
   if (event.type === "commentary") {
     return `commentary:${event.matchId}:${event.ballSeq}`;
+  }
+  if (event.type === "match_state") {
+    const digest = createHash("sha256")
+      .update(JSON.stringify(event.data))
+      .digest("hex");
+    return `match_state:${event.matchId}:${event.data.event}:${digest}`;
   }
   const digest = createHash("sha256")
     .update(JSON.stringify(event.data))

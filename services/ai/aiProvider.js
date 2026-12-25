@@ -1,8 +1,26 @@
 import { env } from "../../config/env.js";
 import AppError from "../../utils/AppError.js";
 
-const providerUnavailable = () =>
-  new AppError(503, "AI provider is temporarily unavailable.");
+const createProviderError = (code, message = "AI provider is temporarily unavailable.") => {
+  const error = new AppError(503, message);
+  error.aiErrorCode = code;
+  return error;
+};
+
+const classifyHttpFailure = (status) => {
+  if (status === 401 || status === 403) return "invalid-api-key";
+  if (status === 404) return "model-not-found";
+  if (status === 429) return "rate-limited";
+  if (status >= 500) return "provider-error";
+  return "request-rejected";
+};
+
+const logAiDiagnostic = ({ provider, model, code, status }) => {
+  const statusPart = status ? ` status=${status}` : "";
+  console.error(
+    `AI provider failure: provider=${provider || "unknown"} model=${model || "unset"} code=${code}${statusPart}`
+  );
+};
 
 export const requestAiCompletion = async ({
   messages,
@@ -17,6 +35,14 @@ export const requestAiCompletion = async ({
   signal,
   fetchImpl = globalThis.fetch
 } = {}) => {
+  const normalizedProvider =
+    typeof provider === "string" ? provider.trim().toLowerCase() : "";
+
+  if (typeof apiKey !== "string" || !apiKey.trim()) {
+    logAiDiagnostic({ provider: normalizedProvider, model, code: "missing-api-key" });
+    throw createProviderError("missing-api-key");
+  }
+
   if (
     !Array.isArray(messages) ||
     messages.length === 0 ||
@@ -29,9 +55,7 @@ export const requestAiCompletion = async ({
     !Number.isFinite(temperature) ||
     !Number.isSafeInteger(maxTokens) ||
     maxTokens < 1 ||
-    !["openai", "gemini"].includes(provider) ||
-    typeof apiKey !== "string" ||
-    !apiKey.trim() ||
+    !["openai", "gemini"].includes(normalizedProvider) ||
     typeof baseUrl !== "string" ||
     !baseUrl.trim() ||
     typeof model !== "string" ||
@@ -40,11 +64,11 @@ export const requestAiCompletion = async ({
     timeoutMs < 1 ||
     typeof fetchImpl !== "function"
   ) {
-    throw providerUnavailable();
+    logAiDiagnostic({ provider: normalizedProvider, model, code: "invalid-configuration" });
+    throw createProviderError("invalid-configuration");
   }
 
   let endpoint;
-  const normalizedProvider = provider.trim().toLowerCase();
   try {
     const providerUrl = new URL(baseUrl);
     if (
@@ -62,7 +86,8 @@ export const requestAiCompletion = async ({
         ? `${base}/models/${encodeURIComponent(model)}:generateContent`
         : `${base}/chat/completions`;
   } catch {
-    throw providerUnavailable();
+    logAiDiagnostic({ provider: normalizedProvider, model, code: "invalid-url" });
+    throw createProviderError("invalid-url");
   }
 
   const systemMessages = messages
@@ -75,7 +100,8 @@ export const requestAiCompletion = async ({
       parts: [{ text: content }]
     }));
   if (conversationalMessages.length === 0) {
-    throw providerUnavailable();
+    logAiDiagnostic({ provider: normalizedProvider, model, code: "invalid-configuration" });
+    throw createProviderError("invalid-configuration");
   }
 
   const requestBody =
@@ -128,7 +154,14 @@ export const requestAiCompletion = async ({
     });
 
     if (!response?.ok) {
-      throw providerUnavailable();
+      const code = classifyHttpFailure(response?.status || 0);
+      logAiDiagnostic({
+        provider: normalizedProvider,
+        model,
+        code,
+        status: response?.status
+      });
+      throw createProviderError(code);
     }
 
     const payload = await response.json();
@@ -140,7 +173,8 @@ export const requestAiCompletion = async ({
             .join("")
         : payload?.choices?.[0]?.message?.content;
     if (typeof content !== "string" || !content.trim()) {
-      throw providerUnavailable();
+      logAiDiagnostic({ provider: normalizedProvider, model, code: "invalid-response" });
+      throw createProviderError("invalid-response");
     }
 
     return content.trim();
@@ -148,7 +182,10 @@ export const requestAiCompletion = async ({
     if (error instanceof AppError) {
       throw error;
     }
-    throw providerUnavailable();
+    const isTimeout = error?.name === "AbortError";
+    const code = isTimeout ? "timeout" : "provider-error";
+    logAiDiagnostic({ provider: normalizedProvider, model, code });
+    throw createProviderError(code);
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener("abort", abortRequest);

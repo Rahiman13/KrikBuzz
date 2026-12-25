@@ -262,7 +262,88 @@ const createValidationMiddleware = (validateBody) => (req, res, next) => {
   return next();
 };
 
+const tossFields = new Set(["winner", "decision"]);
+const tossDecisions = new Set(["bat", "bowl"]);
+
+export const validateTossBody = (body) => {
+  const errors = [];
+  const value = {};
+  if (!validateBodyObject(body, tossFields, errors)) {
+    return { errors, value: null };
+  }
+
+  validateTextField(body, "winner", {
+    required: true,
+    maxLength: 80,
+    errors,
+    value
+  });
+
+  if (typeof body.decision !== "string" || !tossDecisions.has(body.decision.trim().toLowerCase())) {
+    errors.push({
+      field: "decision",
+      message: "decision must be bat or bowl"
+    });
+  } else {
+    value.decision = body.decision.trim().toLowerCase();
+  }
+
+  return { errors, value };
+};
+
+const followOnFields = new Set(["decision"]);
+const followOnDecisions = new Set(["enforce", "decline"]);
+
+export const validateFollowOnBody = (body) => {
+  const errors = [];
+  const value = {};
+  if (!validateBodyObject(body, followOnFields, errors)) {
+    return { errors, value: null };
+  }
+  if (
+    typeof body.decision !== "string" ||
+    !followOnDecisions.has(body.decision.trim().toLowerCase())
+  ) {
+    errors.push({
+      field: "decision",
+      message: "decision must be enforce or decline"
+    });
+  } else {
+    value.decision = body.decision.trim().toLowerCase();
+  }
+  return { errors, value };
+};
+
+const completeMatchFields = new Set(["reason"]);
+const completionReasons = new Set(["duration_expired", "abandoned"]);
+
+export const validateCompleteMatchBody = (body) => {
+  const errors = [];
+  const value = {};
+  if (!validateBodyObject(body, completeMatchFields, errors)) {
+    return { errors, value: null };
+  }
+  if (
+    typeof body.reason !== "string" ||
+    !completionReasons.has(body.reason.trim().toLowerCase())
+  ) {
+    errors.push({
+      field: "reason",
+      message: "reason must be duration_expired or abandoned"
+    });
+  } else {
+    value.reason = body.reason.trim().toLowerCase();
+  }
+  return { errors, value };
+};
+
 export const validateCreateMatch =
   createValidationMiddleware(validateCreateMatchBody);
 export const validateUpdateMatch =
   createValidationMiddleware(validateUpdateMatchBody);
+export const validateRecordToss =
+  createValidationMiddleware(validateTossBody);
+export const validateFollowOn =
+  createValidationMiddleware(validateFollowOnBody);
+export const validateCompleteMatch =
+  createValidationMiddleware(validateCompleteMatchBody);

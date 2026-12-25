@@ -21,7 +21,7 @@ const authMiddleware = async (req, res, next) => {
   let payload;
 
   try {
-    payload = jwt.verify(token, env.JWT_SECRET);
+    payload = jwt.verify(token, env.JWT_SECRET, { algorithms: ["HS256"] });
   } catch {
     return unauthorized(res);
   }
@@ -46,6 +46,9 @@ const authMiddleware = async (req, res, next) => {
 
     return next();
   } catch (error) {
+    if (error?.name === "CastError") {
+      return unauthorized(res);
+    }
     return next(error);
   }
 };

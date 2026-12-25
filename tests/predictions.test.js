@@ -185,13 +185,18 @@ const installModelMocks = () => {
           ball.over === over
       ) || null
     );
-  Ball.aggregate = () => ({
+  Ball.aggregate = (pipeline = []) => ({
     session: async () => {
+      const matchFilter = pipeline[0]?.$match || {
+        matchId: "demo",
+        innings: 1,
+        over: 0
+      };
       const selectedBalls = store.balls.filter(
         (ball) =>
-          ball.matchId === "demo" &&
-          ball.innings === 1 &&
-          ball.over === 0
+          ball.matchId === matchFilter.matchId &&
+          ball.innings === matchFilter.innings &&
+          ball.over === matchFilter.over
       );
       if (selectedBalls.length === 0) {
         return [];
@@ -205,7 +210,13 @@ const installModelMocks = () => {
                 (ball.runs || 0) + (ball.extras || 0)),
             0
           ),
-          deliveryCount: selectedBalls.length
+          deliveryCount: selectedBalls.length,
+          legalBalls: selectedBalls.filter(
+            (ball) =>
+              ball.isLegalDelivery !== false &&
+              ball.extrasType !== "wide" &&
+              ball.extrasType !== "no-ball"
+          ).length
         }
       ];
     }
@@ -247,18 +258,33 @@ const installModelMocks = () => {
     store.predictions.push(prediction);
     return [prediction];
   };
-  Prediction.find = ({ matchId, innings, over, status }) =>
-    makeQuery(
-      store.predictions
-        .filter(
-          (prediction) =>
-            prediction.matchId === matchId &&
-            prediction.innings === innings &&
-            prediction.over === over &&
-            prediction.status === status
-        )
-        .map(({ _id, bucket }) => ({ _id, bucket }))
-    );
+  Prediction.find = ({ userId, matchId, innings, over, status }) => {
+    const filtered = store.predictions
+      .filter(
+        (prediction) =>
+          (userId === undefined ||
+            String(prediction.userId) === String(userId)) &&
+          prediction.matchId === matchId &&
+          (innings === undefined || prediction.innings === innings) &&
+          (over === undefined || prediction.over === over) &&
+          (status === undefined || prediction.status === status)
+      )
+      .map((prediction) => ({ ...prediction }));
+    const query = makeQuery(filtered);
+    query.sort = (spec = {}) => {
+      const entries = Object.entries(spec);
+      filtered.sort((a, b) => {
+        for (const [key, dir] of entries) {
+          const av = a[key] instanceof Date ? a[key].getTime() : a[key];
+          const bv = b[key] instanceof Date ? b[key].getTime() : b[key];
+          if (av !== bv) return av < bv ? -dir : dir;
+        }
+        return 0;
+      });
+      return query;
+    };
+    return query;
+  };
   Prediction.bulkWrite = async (operations) => {
     let modifiedCount = 0;
     for (const { updateOne } of operations) {
@@ -556,10 +582,16 @@ test("scores exact, adjacent, and incorrect buckets once using scoped total runs
       }
     ],
     balls: [
-      { matchId: "demo", innings: 1, over: 0, runs: 4, extras: 2, totalRuns: 6 },
-      { matchId: "demo", innings: 1, over: 0, runs: 5, extras: 2, totalRuns: 7 },
-      { matchId: "demo", innings: 1, over: 1, runs: 0, extras: 100, totalRuns: 100 },
-      { matchId: "demo", innings: 2, over: 0, runs: 0, extras: 100, totalRuns: 100 }
+      { matchId: "demo", innings: 1, over: 0, runs: 1, extras: 0, totalRuns: 1, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 0, runs: 0, extras: 1, extrasType: "wide", totalRuns: 1, isLegalDelivery: false },
+      { matchId: "demo", innings: 1, over: 0, runs: 4, extras: 1, extrasType: "no-ball", totalRuns: 5, isLegalDelivery: false },
+      { matchId: "demo", innings: 1, over: 0, runs: 0, extras: 2, extrasType: "bye", totalRuns: 2, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 0, runs: 1, extras: 0, totalRuns: 1, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 0, runs: 1, extras: 0, totalRuns: 1, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 0, runs: 2, extras: 0, totalRuns: 2, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 0, runs: 0, extras: 0, totalRuns: 0, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 1, runs: 0, extras: 100, totalRuns: 100, isLegalDelivery: true },
+      { matchId: "demo", innings: 2, over: 0, runs: 0, extras: 100, totalRuns: 100, isLegalDelivery: true }
     ]
   });
 
@@ -577,6 +609,7 @@ test("scores exact, adjacent, and incorrect buckets once using scoped total runs
   });
 
   assert.equal(firstScore.totalRuns, 13);
+  assert.equal(firstScore.legalBalls, 6);
   assert.equal(firstScore.scoredCount, 3);
   assert.deepEqual(
     store.predictions.map(({ points }) => points),
@@ -584,6 +617,257 @@ test("scores exact, adjacent, and incorrect buckets once using scoped total runs
   );
   assert.equal(secondScore.scoredCount, 0);
   assert.ok(store.predictions.every(({ status }) => status === "scored"));
+});
+
+test("keeps predictions pending when an over has fewer than 6 legal balls (including wides and no-balls)", async () => {
+  resetStore({
+    predictions: [
+      {
+        _id: new mongoose.Types.ObjectId(),
+        userId: fanId,
+        matchId: "demo",
+        innings: 1,
+        over: 6,
+        bucket: "0-5",
+        points: 0,
+        status: "pending"
+      }
+    ],
+    balls: [
+      { matchId: "demo", innings: 1, over: 5, runs: 1, extras: 0, totalRuns: 1, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 5, runs: 0, extras: 1, extrasType: "wide", totalRuns: 1, isLegalDelivery: false },
+      { matchId: "demo", innings: 1, over: 5, runs: 0, extras: 1, extrasType: "no-ball", totalRuns: 1, isLegalDelivery: false },
+      { matchId: "demo", innings: 1, over: 5, runs: 0, extras: 1, extrasType: "wide", totalRuns: 1, isLegalDelivery: false },
+      { matchId: "demo", innings: 1, over: 5, runs: 0, extras: 0, totalRuns: 0, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 5, runs: 0, extras: 0, totalRuns: 0, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 5, runs: 1, extras: 0, totalRuns: 1, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 5, runs: 0, extras: 0, totalRuns: 0, isLegalDelivery: true }
+    ]
+  });
+
+  // 8 deliveries total, but only 5 legal balls — must stay pending!
+  const premature = await predictionService.scoreCompletedOver({
+    matchId: "demo",
+    innings: 1,
+    over: 6,
+    session: {}
+  });
+  assert.equal(premature.scoredCount, 0);
+  assert.equal(premature.skipped, "over_incomplete");
+  assert.equal(premature.legalBalls, 5);
+  assert.equal(store.predictions[0].status, "pending");
+  assert.equal(store.predictions[0].points, 0);
+
+  // Add the 6th legal ball — now settles!
+  store.balls.push({
+    matchId: "demo",
+    innings: 1,
+    over: 5,
+    runs: 0,
+    extras: 0,
+    totalRuns: 0,
+    isLegalDelivery: true
+  });
+  const settled = await predictionService.scoreCompletedOver({
+    matchId: "demo",
+    innings: 1,
+    over: 6,
+    session: {}
+  });
+  assert.equal(settled.scoredCount, 1);
+  assert.equal(settled.totalRuns, 5);
+  assert.equal(settled.legalBalls, 6);
+  assert.equal(store.predictions[0].status, "scored");
+  assert.equal(store.predictions[0].points, 10);
+});
+
+test("isolates innings 1 vs 2 and over 3 vs over 6 during settlement", async () => {
+  resetStore({
+    predictions: [
+      {
+        _id: new mongoose.Types.ObjectId(),
+        userId: fanId,
+        matchId: "demo",
+        innings: 1,
+        over: 3,
+        bucket: "6-10",
+        points: 0,
+        status: "pending"
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        userId: fanId,
+        matchId: "demo",
+        innings: 1,
+        over: 6,
+        bucket: "0-5",
+        points: 0,
+        status: "pending"
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        userId: fanId,
+        matchId: "demo",
+        innings: 2,
+        over: 3,
+        bucket: "11+",
+        points: 0,
+        status: "pending"
+      }
+    ],
+    balls: [
+      // Innings 1, Over 3 (ballOver = 2): 6 legal balls, total 6 runs (exact 6-10 -> 10 pts)
+      ...Array.from({ length: 6 }, () => ({
+        matchId: "demo",
+        innings: 1,
+        over: 2,
+        runs: 1,
+        extras: 0,
+        totalRuns: 1,
+        isLegalDelivery: true
+      })),
+      // Innings 1, Over 6 (ballOver = 5): only 3 legal balls (incomplete)
+      ...Array.from({ length: 3 }, () => ({
+        matchId: "demo",
+        innings: 1,
+        over: 5,
+        runs: 1,
+        extras: 0,
+        totalRuns: 1,
+        isLegalDelivery: true
+      })),
+      // Innings 2, Over 3 (ballOver = 2): 6 legal balls, total 18 runs (exact 11+ -> 10 pts)
+      ...Array.from({ length: 6 }, () => ({
+        matchId: "demo",
+        innings: 2,
+        over: 2,
+        runs: 3,
+        extras: 0,
+        totalRuns: 3,
+        isLegalDelivery: true
+      }))
+    ]
+  });
+
+  const resInn1Over3 = await predictionService.scoreCompletedOver({
+    matchId: "demo",
+    innings: 1,
+    over: 3,
+    session: {}
+  });
+  assert.equal(resInn1Over3.scoredCount, 1);
+  assert.equal(store.predictions[0].status, "scored");
+  assert.equal(store.predictions[0].points, 10);
+  // Over 6 and Innings 2 Over 3 must remain untouched
+  assert.equal(store.predictions[1].status, "pending");
+  assert.equal(store.predictions[2].status, "pending");
+
+  const resInn2Over3 = await predictionService.scoreCompletedOver({
+    matchId: "demo",
+    innings: 2,
+    over: 3,
+    session: {}
+  });
+  assert.equal(resInn2Over3.scoredCount, 1);
+  assert.equal(store.predictions[2].status, "scored");
+  assert.equal(store.predictions[2].points, 10);
+  assert.equal(store.predictions[1].status, "pending");
+});
+
+test("allows settling an incomplete final over when inningsComplete is true (all out)", async () => {
+  resetStore({
+    predictions: [
+      {
+        _id: new mongoose.Types.ObjectId(),
+        userId: fanId,
+        matchId: "demo",
+        innings: 1,
+        over: 4,
+        bucket: "0-5",
+        points: 0,
+        status: "pending"
+      }
+    ],
+    balls: [
+      { matchId: "demo", innings: 1, over: 3, runs: 2, extras: 0, totalRuns: 2, isLegalDelivery: true },
+      { matchId: "demo", innings: 1, over: 3, runs: 0, extras: 0, totalRuns: 0, isWicket: true, isLegalDelivery: true }
+    ]
+  });
+
+  const settled = await predictionService.scoreCompletedOver({
+    matchId: "demo",
+    innings: 1,
+    over: 4,
+    session: {},
+    inningsComplete: true
+  });
+  assert.equal(settled.scoredCount, 1);
+  assert.equal(store.predictions[0].status, "scored");
+  assert.equal(store.predictions[0].points, 10);
+});
+
+test("GET /api/matches/:id/predictions returns only the authenticated user's own predictions", async () => {
+  const now = new Date();
+  resetStore({
+    predictions: [
+      {
+        _id: new mongoose.Types.ObjectId(),
+        userId: fanId,
+        matchId: "demo",
+        innings: 1,
+        over: 3,
+        bucket: "6-10",
+        points: 10,
+        status: "scored",
+        createdAt: now,
+        updatedAt: now
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        userId: fanId,
+        matchId: "demo",
+        innings: 1,
+        over: 6,
+        bucket: "0-5",
+        points: 0,
+        status: "pending",
+        createdAt: now,
+        updatedAt: now
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        userId: tieFanId,
+        matchId: "demo",
+        innings: 1,
+        over: 3,
+        bucket: "11+",
+        points: 3,
+        status: "scored",
+        createdAt: now,
+        updatedAt: now
+      }
+    ]
+  });
+
+  const guestRes = await fetch(`${baseUrl}/api/matches/demo/predictions`);
+  assert.equal(guestRes.status, 401);
+
+  const missingRes = await fetch(`${baseUrl}/api/matches/missing/predictions`, {
+    headers: { authorization: `Bearer ${tokenFor(fanId)}` }
+  });
+  assert.equal(missingRes.status, 404);
+
+  const res = await fetch(`${baseUrl}/api/matches/demo/predictions`, {
+    headers: { authorization: `Bearer ${tokenFor(fanId)}` }
+  });
+  const body = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(body.predictions.length, 2);
+  assert.equal(body.predictions[0].over, 6);
+  assert.equal(body.predictions[0].status, "pending");
+  assert.equal(body.predictions[1].over, 3);
+  assert.equal(body.predictions[1].status, "scored");
+  assert.equal(body.predictions[1].points, 10);
 });
 
 test("leaderboard ranks by points, breaks ties by user ID, and exposes only names", async () => {

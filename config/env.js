@@ -18,9 +18,29 @@ const aiBaseUrl =
     ? defaultAiBaseUrl
     : configuredAiBaseUrl;
 
+export const parseTrustProxySetting = (rawValue) => {
+  if (rawValue === undefined || rawValue === null) {
+    return false;
+  }
+  const normalized = String(rawValue).trim().toLowerCase();
+  if (!normalized || normalized === "false" || normalized === "0") {
+    return false;
+  }
+  if (/^[1-9]\d*$/.test(normalized)) {
+    const hops = Number(normalized);
+    if (Number.isSafeInteger(hops) && hops <= 10) {
+      return hops;
+    }
+  }
+  throw new Error(
+    "TRUST_PROXY must be false/0 or a positive integer hop count between 1 and 10"
+  );
+};
+
 export const env = {
   PORT: Number(process.env.PORT || 5000),
   NODE_ENV: process.env.NODE_ENV || "development",
+  TRUST_PROXY: process.env.TRUST_PROXY?.trim() || "false",
   MONGODB_URI: process.env.MONGODB_URI,
   JWT_SECRET: process.env.JWT_SECRET,
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || "7d",
@@ -31,7 +51,7 @@ export const env = {
   AI_BASE_URL: aiBaseUrl,
   AI_MODEL:
     process.env.AI_MODEL ||
-    (configuredAiProvider === "gemini" ? "gemini-2.0-flash" : "gpt-4o-mini"),
+    (configuredAiProvider === "gemini" ? "gemini-2.5-flash" : "gpt-4o-mini"),
   AI_MODERATION_TIMEOUT_MS: Number(
     process.env.AI_MODERATION_TIMEOUT_MS || 5000
   ),
@@ -102,6 +122,8 @@ export const validateEnv = () => {
   if (!Number.isInteger(env.PORT) || env.PORT < 1 || env.PORT > 65535) {
     throw new Error("PORT must be an integer between 1 and 65535");
   }
+
+  parseTrustProxySetting(env.TRUST_PROXY);
 
   if (
     !Number.isSafeInteger(env.AI_MODERATION_TIMEOUT_MS) ||

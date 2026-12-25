@@ -76,6 +76,193 @@ const simulatorLeaseSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const tossSchema = new mongoose.Schema(
+  {
+    winner: {
+      type: String,
+      trim: true,
+      required: true,
+      maxlength: 80
+    },
+    decision: {
+      type: String,
+      enum: ["bat", "bowl"],
+      required: true
+    },
+    completedAt: {
+      type: Date,
+      required: true
+    }
+  },
+  { _id: false }
+);
+
+const matchResultSchema = new mongoose.Schema(
+  {
+    outcome: {
+      type: String,
+      enum: ["win", "tie", "draw", "no_result"],
+      required: true
+    },
+    winner: {
+      type: String,
+      trim: true,
+      default: null
+    },
+    marginType: {
+      type: String,
+      enum: ["runs", "wickets", "innings_and_runs", null],
+      default: null
+    },
+    marginValue: {
+      type: Number,
+      min: 0,
+      default: 0
+    },
+    summary: {
+      type: String,
+      trim: true,
+      required: true
+    }
+  },
+  { _id: false }
+);
+
+const inningsDeclarationSchema = new mongoose.Schema(
+  {
+    innings: {
+      type: Number,
+      min: 1,
+      max: 4,
+      required: true,
+      validate: {
+        validator: Number.isSafeInteger,
+        message: "innings must be an integer between 1 and 4"
+      }
+    },
+    team: {
+      type: String,
+      trim: true,
+      required: true,
+      maxlength: 80
+    },
+    runs: {
+      type: Number,
+      min: 0,
+      required: true,
+      validate: {
+        validator: isSafeNonNegativeInteger,
+        message: "runs must be a non-negative integer"
+      }
+    },
+    wickets: {
+      type: Number,
+      min: 0,
+      max: 10,
+      required: true,
+      validate: {
+        validator: Number.isSafeInteger,
+        message: "wickets must be an integer"
+      }
+    },
+    legalBalls: {
+      type: Number,
+      min: 0,
+      required: true,
+      validate: {
+        validator: isSafeNonNegativeInteger,
+        message: "legalBalls must be a non-negative integer"
+      }
+    },
+    declaredAt: {
+      type: Date,
+      required: true
+    },
+    declaredBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null
+    }
+  },
+  { _id: false }
+);
+
+const followOnStateSchema = new mongoose.Schema(
+  {
+    eligible: {
+      type: Boolean,
+      default: false
+    },
+    lead: {
+      type: Number,
+      default: 0
+    },
+    threshold: {
+      type: Number,
+      min: 1,
+      default: 200
+    },
+    offeredTo: {
+      type: String,
+      trim: true,
+      default: null
+    },
+    battingSecondTeam: {
+      type: String,
+      trim: true,
+      default: null
+    },
+    enforced: {
+      type: Boolean,
+      default: null
+    },
+    decision: {
+      type: String,
+      enum: ["enforce", "decline", null],
+      default: null
+    },
+    decidedAt: {
+      type: Date,
+      default: null
+    },
+    decidedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null
+    }
+  },
+  { _id: false }
+);
+
+const testStateSchema = new mongoose.Schema(
+  {
+    declarations: {
+      type: [inningsDeclarationSchema],
+      default: []
+    },
+    followOn: {
+      type: followOnStateSchema,
+      default: undefined
+    },
+    maxDurationOvers: {
+      type: Number,
+      min: 1,
+      default: undefined
+    },
+    followOnThreshold: {
+      type: Number,
+      min: 1,
+      default: undefined
+    },
+    completionReason: {
+      type: String,
+      enum: ["result", "duration_expired", "abandoned", null],
+      default: null
+    }
+  },
+  { _id: false }
+);
+
 const matchSchema = new mongoose.Schema(
   {
     matchId: {
@@ -130,9 +317,18 @@ const matchSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["scheduled", "live", "completed", "paused"],
+      enum: ["scheduled", "live", "completed", "paused", "archived"],
       default: "scheduled",
       index: true
+    },
+    archivedAt: {
+      type: Date,
+      default: null
+    },
+    archivedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null
     },
     simulationPaused: {
       type: Boolean,
@@ -195,6 +391,22 @@ const matchSchema = new mongoose.Schema(
     },
     simulationState: {
       type: simulationStateSchema,
+      default: undefined
+    },
+    toss: {
+      type: tossSchema,
+      default: undefined
+    },
+    tossRequired: {
+      type: Boolean,
+      default: false
+    },
+    testState: {
+      type: testStateSchema,
+      default: undefined
+    },
+    result: {
+      type: matchResultSchema,
       default: undefined
     },
     simulatorLease: {
